@@ -1,0 +1,90 @@
+COMPANION EXPERT_DOWNLOADER — version 1.3.1
+============================================
+
+Le companion est le petit programme local qui laisse ffmpeg télécharger les
+flux HLS et les assembler en MP4. Sans lui (ou sans ffmpeg), seuls les fichiers
+MP4 et WebM directs fonctionnent avec Firefox.
+
+Contenu du dossier
+------------------
+- com.nino.downloadhelper.py       le companion (Python, bibliothèque standard)
+- install-companion-macos.sh       installation pour le compte macOS courant
+- install-companion-windows.bat    installation Windows (compte courant, sans admin)
+- com.nino.downloadhelper.json     exemple de manifeste macOS (chemin absolu)
+
+
+Installation sur macOS
+----------------------
+1. ffmpeg doit être installé. Avec Homebrew :
+       brew install ffmpeg
+2. Dans le Terminal, placez-vous dans ce dossier, puis lancez :
+       bash install-companion-macos.sh
+   Le script installe le companion dans
+       ~/Library/Application Support/Mozilla/NativeMessagingHosts
+   et génère le manifeste avec VOTRE chemin (plus de /Users/nino codé en dur).
+3. Redémarrez Firefox.
+4. Vérifiez : icône de l'extension → menu ☰ → Paramètres et aide →
+   « Vérifier le companion ». Vous devez voir « Prêt » et « ffmpeg Détecté ».
+
+
+Installation sous Windows
+-------------------------
+1. Il faut Python 3 (python.org, cocher « Add Python to PATH ») et ffmpeg.
+   Pour ffmpeg : winget install Gyan.FFmpeg
+   (le companion cherche aussi WinGet, Scoop, Chocolatey et C:\ffmpeg\bin).
+2. Double-cliquez sur install-companion-windows.bat.
+   Le script, sans droits administrateur :
+     - copie le companion dans %LOCALAPPDATA%\Expert_Downloader\companion ;
+     - crée le lanceur com.nino.downloadhelper.cmd ;
+     - écrit un manifeste dont « path » est relatif au manifeste ;
+     - crée la clé de registre utilisateur
+         HKCU\Software\Mozilla\NativeMessagingHosts\com.nino.downloadhelper
+       dont la valeur par défaut est le chemin absolu du manifeste.
+   Cette clé de registre est OBLIGATOIRE avec Firefox sous Windows : un
+   manifeste simplement posé dans un dossier n'est pas lu.
+3. Redémarrez Firefox, puis : Paramètres et aide → « Vérifier le companion ».
+4. Désinstallation :
+       reg delete "HKCU\Software\Mozilla\NativeMessagingHosts\com.nino.downloadhelper" /f
+       rmdir /s "%LOCALAPPDATA%\Expert_Downloader\companion"
+
+Note : ce script Windows a été revu d'après la documentation Mozilla
+(manifeste natif Windows), mais n'a pas pu être exécuté sur une machine
+Windows dans cet environnement (macOS). À valider sur une machine Windows.
+
+
+Mise à jour depuis la 1.2.0
+---------------------------
+Relancez simplement le script : il remplace le companion précédent par la
+version 1.3.1, compatible avec l'extension 1.2.0 comme avec la 1.3.x.
+Pour désinstaller sur macOS :
+       rm ~/Library/Application\ Support/Mozilla/NativeMessagingHosts/com.nino.downloadhelper.*
+
+
+Ce qui a changé depuis la 1.3.0 (Windows)
+-----------------------------------------
+- install-companion-windows.bat : ajout de la clé de registre Hive utilisateur
+  exigée par Firefox, manifeste à chemin relatif, lanceur .cmd, vérification
+  de Python, messages d'erreur, chemin d'installation dédié.
+- Dossier Téléchargements par défaut : utilisation du dossier « Téléchargements
+  connus » de Windows (déplacé/OneDrive compris), avec repli sur ~/Downloads.
+- ffprobe.exe : le compagnon recherche maintenant le bon nom avec .exe à côté
+  de ffmpeg.exe.
+- Noms réservés Windows (CON, NUL, COM1…) : préfixés par « _ ».
+- ffmpeg est cherché aussi dans WinGet, Scoop, Chocolatey et C:\ffmpeg\bin.
+- Pas de fenêtre console parasite pour ffmpeg sous Windows (CREATE_NO_WINDOW).
+
+
+Ce qui avait changé en 1.3.0
+---------------------------
+- Progression plus fluide : la sortie de ffmpeg n'est plus lue par blocs de
+  512 octets (la progression sautait). Le lecteur remonte un morceau dès
+  qu'il arrive.
+- Le schéma « file » n'est plus autorisé dans les playlists HLS ; le companion
+  ne peut plus aller lire des fichiers locaux par ce biais.
+- Options -sn -dn : les sous-titres et pistes de données sont ignorés, ce qui
+  évite des échecs de multiplexage MP4.
+- Nom de fichier réservé de façon atomique : deux téléchargements simultanés
+  portant le même nom ne peuvent plus s'écraser (nom (2), etc.).
+- Le fil de surveillance recule immédiatement après une demande d'arrêt (le
+  processus ne traîne plus 5 secondes).
+- Mêmes vérifications anti-injection (en-têtes), noms de fichiers et dossiers.

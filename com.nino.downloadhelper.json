@@ -1,0 +1,9 @@
+{
+  "name": "com.nino.downloadhelper",
+  "description": "Companion pour Expert_Downloader",
+  "path": "/Users/nino/Library/Application Support/Mozilla/NativeMessagingHosts/com.nino.downloadhelper.py",
+  "type": "stdio",
+  "allowed_extensions": [
+    "{d8ce70ff-457f-4bba-82ed-5f172228b319}"
+  ]
+}
