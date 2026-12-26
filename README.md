@@ -26,6 +26,10 @@ piste audio par défaut), les assemble en fMP4 local, puis muxe le tout avec
 ffmpeg sans réencodage. La durée réelle du fichier est vérifiée ; un fichier
 tronqué est supprimé au lieu d’être annoncé comme terminé.
 
+Pour les masters HLS classiques que ffmpeg lit mal (variante vue sans vidéo),
+le companion lit directement la variante vidéo quand ffprobe confirme qu’elle
+contient l’audio.
+
 ## Prérequis
 
 - **Python 3**

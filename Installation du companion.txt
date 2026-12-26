@@ -98,7 +98,8 @@ Correctif du 26 décembre 2026 — HLS à segments byte-range
   avec ffmpeg sans réencodage.
 - Contrôle de durée : si le MP4 produit est plus court que prévu, il est
   supprimé et le téléchargement est signalé comme incomplet.
-- Les playlists HLS sans byte-range utilisent toujours le traitement ffmpeg
-  précédent.
+- Les playlists HLS sans byte-range gardent le traitement ffmpeg. Si un master
+  HLS est mal lu par ffmpeg (le companion ne voit alors que les pistes audio),
+  il vérifie la variante vidéo et la lit directement si elle contient l'audio.
 - Pour appliquer : réinstallez le companion (install-companion-macos.sh ou
   install-companion-windows.bat).

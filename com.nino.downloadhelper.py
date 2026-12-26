@@ -556,6 +556,33 @@ def _hls_telecharger_piste(info, entetes, destination, libelle):
     return total
 
 
+def _hls_pistes(ffprobe, url, headers, user_agent):
+    """Ensemble des types de pistes (video, audio…) lus par ffprobe, ou None."""
+    if not ffprobe:
+        return None
+    cmd = [ffprobe, "-v", "error", "-extension_picky", "0", "-allowed_extensions", "ALL"]
+    if user_agent:
+        cmd += ["-user_agent", user_agent]
+    if headers:
+        cmd += ["-headers", headers]
+    cmd += ["-show_entries", "stream=codec_type", "-of", "csv=p=0", url]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+            **NO_WINDOW_FLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {ligne.strip() for ligne in proc.stdout.splitlines() if ligne.strip()}
+
+
 def convert_hls_par_plages(ffmpeg, ffprobe, url, headers, user_agent, output):
     """Contourne le bug ffmpeg des playlists HLS en EXT-X-BYTERANGE.
 
@@ -581,6 +608,15 @@ def convert_hls_par_plages(ffmpeg, ffprobe, url, headers, user_agent, output):
                 return None
             video_texte = _hls_lire(video_url, entetes)
             if "#EXT-X-BYTERANGE" not in video_texte:
+                # Certains masters HLS font échouer le démultiplexeur HLS de
+                # ffmpeg (il ne voit alors que les pistes audio du groupe).
+                # Si la variante vidéo contient elle-même l'audio, on la lit
+                # directement : même contenu, sans passer par le master.
+                if "#EXT-X-STREAM-INF" in video_texte:
+                    return None
+                pistes = _hls_pistes(ffprobe, video_url, headers, user_agent)
+                if pistes and "video" in pistes and "audio" in pistes:
+                    return convert(ffmpeg, ffprobe, video_url, headers, user_agent, output)
                 return None
             if "#EXT-X-KEY:" in video_texte:
                 return None
