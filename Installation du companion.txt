@@ -88,3 +88,17 @@ Ce qui avait changé en 1.3.0
 - Le fil de surveillance recule immédiatement après une demande d'arrêt (le
   processus ne traîne plus 5 secondes).
 - Mêmes vérifications anti-injection (en-têtes), noms de fichiers et dossiers.
+
+
+Correctif du 26 décembre 2026 — HLS à segments byte-range
+---------------------------------------------------------
+- Nouveau téléchargement direct des fragments HLS EXT-X-BYTERANGE : le
+  companion récupère la vidéo et la piste audio par défaut par requêtes HTTP
+  Range, concatène les fragments fMP4, puis effectue le multiplexage final
+  avec ffmpeg sans réencodage.
+- Contrôle de durée : si le MP4 produit est plus court que prévu, il est
+  supprimé et le téléchargement est signalé comme incomplet.
+- Les playlists HLS sans byte-range utilisent toujours le traitement ffmpeg
+  précédent.
+- Pour appliquer : réinstallez le companion (install-companion-macos.sh ou
+  install-companion-windows.bat).

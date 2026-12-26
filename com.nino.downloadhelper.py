@@ -14,6 +14,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 MAX_MESSAGE = 1024 * 1024
@@ -287,6 +291,352 @@ def build_command(ffmpeg, url, headers, user_agent, output, use_bsf):
     return cmd
 
 
+class HlsErreur(Exception):
+    """Erreur lisible pendant le téléchargement de fragments HLS."""
+
+
+class HlsAnnule(Exception):
+    """Téléchargement HLS interrompu par l'utilisateur."""
+
+
+def _hls_attributs(texte):
+    """Attributs d'une balise HLS : NAME="valeur" ou NAME=valeur."""
+    resultat = {}
+    for m in re.finditer(r'([A-Za-z0-9-]+)\s*=\s*("(?:\\.|[^"])*"|[^,]*)', texte):
+        valeur = m.group(2).strip()
+        if len(valeur) >= 2 and valeur[0] == '"' and valeur[-1] == '"':
+            valeur = valeur[1:-1]
+        resultat[m.group(1)] = valeur
+    return resultat
+
+
+def _hls_entetes(block, user_agent):
+    """Transforme le bloc « Referer: …\r\nOrigin: … » en dictionnaire HTTP."""
+    entetes = {"Accept": "*/*", "Accept-Encoding": "identity"}
+    if user_agent:
+        entetes["User-Agent"] = user_agent
+    for ligne in (block or "").splitlines():
+        if ":" not in ligne:
+            continue
+        nom, valeur = ligne.split(":", 1)
+        nom = nom.strip()
+        if nom:
+            entetes[nom] = valeur.strip()
+    return entetes
+
+
+def _hls_lire(url, entetes, limite=8 * 1024 * 1024):
+    """Lit une playlist HLS (petit fichier texte)."""
+    try:
+        requete = urllib.request.Request(url, headers=entetes)
+        with urllib.request.urlopen(requete, timeout=30) as reponse:
+            if getattr(reponse, "status", 200) not in (200, 206):
+                raise HlsErreur("Playlist HLS refusée")
+            donnees = reponse.read(limite + 1)
+    except HlsErreur:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise HlsErreur("Playlist HLS refusée (HTTP " + str(exc.code) + ")")
+    except Exception as exc:
+        raise HlsErreur("Playlist HLS illisible : " + str(exc)[:100])
+    if len(donnees) > limite:
+        raise HlsErreur("Playlist HLS trop grande")
+    return donnees.decode("utf-8-sig", "replace")
+
+
+def _hls_analyser_media(texte, base):
+    """Liste les segments et leur plage d'octets d'une playlist HLS média.
+
+    Gère EXT-X-MAP (init fMP4) et EXT-X-BYTERANGE avec ou sans offset.
+    Un segment sans BYTERANGE est accepté (length = None, téléchargement entier).
+    """
+    segments = []
+    init = None
+    attente = None
+    duree_attente = 0.0
+    duree_totale = 0.0
+    prochain_offset = 0
+
+    for brut in texte.splitlines():
+        ligne = brut.strip()
+        if not ligne:
+            continue
+        if ligne.startswith("#EXT-X-MAP:"):
+            a = _hls_attributs(ligne.split(":", 1)[1])
+            uri = a.get("URI") or ""
+            if not uri:
+                continue
+            url = urllib.parse.urljoin(base, uri)
+            if not url.startswith(("http://", "https://")):
+                raise HlsErreur("Adresse de playlist refusée")
+            longueur = offset = None
+            if a.get("BYTERANGE"):
+                m = re.fullmatch(r"(\d+)(?:@(\d+))?", a["BYTERANGE"].strip())
+                if not m:
+                    raise HlsErreur("Plage d'octets HLS invalide")
+                longueur = int(m.group(1))
+                offset = int(m.group(2)) if m.group(2) else 0
+            init = {"url": url, "length": longueur, "offset": offset}
+        elif ligne.startswith("#EXT-X-BYTERANGE:"):
+            m = re.fullmatch(r"(\d+)(?:@(\d+))?", ligne.split(":", 1)[1].strip())
+            if not m:
+                raise HlsErreur("Plage d'octets HLS invalide")
+            longueur = int(m.group(1))
+            offset = int(m.group(2)) if m.group(2) else prochain_offset
+            attente = (longueur, offset)
+            prochain_offset = offset + longueur
+        elif ligne.startswith("#EXTINF:"):
+            try:
+                duree_attente = float(ligne.split(":", 1)[1].split(",", 1)[0])
+            except ValueError:
+                duree_attente = 0.0
+        elif ligne.startswith("#"):
+            continue
+        else:
+            url = urllib.parse.urljoin(base, ligne)
+            if not url.startswith(("http://", "https://")):
+                raise HlsErreur("Adresse de segment refusée")
+            if attente is None:
+                longueur = offset = None
+            else:
+                longueur, offset = attente
+            segments.append({
+                "url": url,
+                "length": longueur,
+                "offset": offset,
+                "duration": duree_attente,
+            })
+            duree_totale += duree_attente
+            attente = None
+            duree_attente = 0.0
+
+    return {"init": init, "segments": segments, "duration": duree_totale}
+
+
+def _hls_choisir_master(texte, base):
+    """Choisit la meilleure variante vidéo et sa piste audio par défaut."""
+    audios = []
+    variantes = []
+    lignes = texte.splitlines()
+    for i, brut in enumerate(lignes):
+        ligne = brut.strip()
+        if ligne.startswith("#EXT-X-MEDIA:"):
+            a = _hls_attributs(ligne.split(":", 1)[1])
+            if a.get("TYPE") == "AUDIO" and a.get("URI"):
+                audios.append(a)
+        elif ligne.startswith("#EXT-X-STREAM-INF:"):
+            a = _hls_attributs(ligne.split(":", 1)[1])
+            j = i + 1
+            while j < len(lignes) and (not lignes[j].strip() or lignes[j].lstrip().startswith("#")):
+                j += 1
+            if j < len(lignes):
+                try:
+                    bande = int(a.get("BANDWIDTH") or 0)
+                except ValueError:
+                    bande = 0
+                variantes.append((bande, a, urllib.parse.urljoin(base, lignes[j].strip())))
+    if not variantes:
+        return None
+
+    _, meilleur, video_url = max(variantes, key=lambda item: item[0])
+    groupe = meilleur.get("AUDIO") or ""
+    candidates = [a for a in audios if groupe and a.get("GROUP-ID") == groupe]
+    if not candidates:
+        candidates = audios
+    audio_url = None
+    if candidates:
+        defaut = next((a for a in candidates if (a.get("DEFAULT") or "").upper() == "YES"), None)
+        choix = defaut or candidates[0]
+        audio_url = urllib.parse.urljoin(base, choix["URI"])
+    return {"video_url": video_url, "audio_url": audio_url}
+
+
+def _hls_arret(arret):
+    return cancel_event.is_set() or (arret is not None and arret.is_set())
+
+
+def _hls_telecharger_partie(url, offset, length, destination, entetes, arret, essais=3):
+    """Télécharge un fragment (ou une plage d'octets) et le vérifie en taille."""
+    for essai in range(essais):
+        if _hls_arret(arret):
+            raise HlsAnnule()
+        try:
+            h = dict(entetes)
+            if length is not None:
+                h["Range"] = "bytes=" + str(offset) + "-" + str(offset + length - 1)
+            requete = urllib.request.Request(url, headers=h)
+            with urllib.request.urlopen(requete, timeout=30) as reponse:
+                if length is not None and getattr(reponse, "status", 200) != 206:
+                    raise HlsErreur("Le CDN ignore la plage d'octets demandée")
+                reste = length
+                with destination.open("wb") as sortie:
+                    while True:
+                        if _hls_arret(arret):
+                            raise HlsAnnule()
+                        bloc = reponse.read(65536 if reste is None else min(65536, reste))
+                        if not bloc:
+                            break
+                        sortie.write(bloc)
+                        if reste is not None:
+                            reste -= len(bloc)
+                            if reste <= 0:
+                                break
+            if length is not None and reste != 0:
+                raise HlsErreur("Fragment HLS incomplet")
+            return
+        except HlsAnnule:
+            raise
+        except Exception as exc:
+            if essai == essais - 1:
+                if isinstance(exc, urllib.error.HTTPError):
+                    detail = "HTTP " + str(exc.code)
+                elif isinstance(exc, urllib.error.URLError):
+                    detail = str(exc.reason)[:100]
+                else:
+                    detail = str(exc)[:100]
+                raise HlsErreur("Fragment HLS : " + detail)
+            time.sleep(0.5 * (essai + 1))
+
+
+def _hls_telecharger_piste(info, entetes, destination, libelle):
+    """Télécharge tous les fragments d'une playlist dans un fMP4 concaténé."""
+    morceaux = info.get("segments") or []
+    if not morceaux:
+        raise HlsErreur("Playlist HLS vide")
+    dossier = destination.parent / (".fragments-" + destination.stem)
+    dossier.mkdir(exist_ok=True)
+    arret = threading.Event()
+    fait = 0.0
+    dernier = time.monotonic()
+    total = float(info.get("duration") or 0.0)
+
+    if info.get("init"):
+        init = info["init"]
+        _hls_telecharger_partie(
+            init["url"], init.get("offset") or 0, init.get("length"),
+            dossier / "init.bin", entetes, arret,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        taches = {}
+        try:
+            for i, morceau in enumerate(morceaux):
+                taches[pool.submit(
+                    _hls_telecharger_partie,
+                    morceau["url"], morceau.get("offset") or 0, morceau.get("length"),
+                    dossier / (str(i).zfill(6) + ".bin"), entetes, arret,
+                )] = i
+            for future in as_completed(taches):
+                i = taches[future]
+                future.result()
+                fait += float(morceaux[i].get("duration") or 0.0)
+                maintenant = time.monotonic()
+                if maintenant - dernier >= 0.75:
+                    dernier = maintenant
+                    pct = int(fait * 100 / total) if total > 0 else 0
+                    send({
+                        "type": "progress",
+                        "detail": "Téléchargement " + libelle + " " + str(pct) + " % · " + clock(fait),
+                    })
+        except BaseException:
+            arret.set()
+            raise
+
+    with destination.open("wb") as sortie:
+        init_path = dossier / "init.bin"
+        if init_path.exists():
+            with init_path.open("rb") as entree:
+                shutil.copyfileobj(entree, sortie, 1024 * 1024)
+        for i in range(len(morceaux)):
+            with (dossier / (str(i).zfill(6) + ".bin")).open("rb") as entree:
+                shutil.copyfileobj(entree, sortie, 1024 * 1024)
+
+    if total > 0:
+        send({"type": "progress", "detail": "Téléchargement " + libelle + " 100 % · " + clock(total)})
+    return total
+
+
+def convert_hls_par_plages(ffmpeg, ffprobe, url, headers, user_agent, output):
+    """Contourne le bug ffmpeg des playlists HLS en EXT-X-BYTERANGE.
+
+    Retourne None si la playlist n'utilise pas de byte-range (on garde alors
+    le chemin ffmpeg historique), True si le MP4 a été écrit, False en erreur.
+    """
+    if ".m3u8" not in url.lower():
+        return None
+    entetes = _hls_entetes(headers, user_agent)
+    temporaire = None
+    try:
+        texte = _hls_lire(url, entetes)
+        if "#EXTM3U" not in texte[:100]:
+            return None
+        audio_info = None
+        if "#EXT-X-STREAM-INF" in texte:
+            choix = _hls_choisir_master(texte, url)
+            if not choix:
+                return None
+            video_url = choix.get("video_url")
+            audio_url = choix.get("audio_url")
+            if not video_url:
+                return None
+            video_texte = _hls_lire(video_url, entetes)
+            if "#EXT-X-BYTERANGE" not in video_texte:
+                return None
+            if "#EXT-X-KEY:" in video_texte:
+                return None
+            video_info = _hls_analyser_media(video_texte, video_url)
+            if audio_url:
+                audio_texte = _hls_lire(audio_url, entetes)
+                if "#EXT-X-BYTERANGE" in audio_texte and "#EXT-X-KEY:" not in audio_texte:
+                    audio_info = _hls_analyser_media(audio_texte, audio_url)
+        else:
+            if "#EXT-X-BYTERANGE" not in texte or "#EXT-X-KEY:" in texte:
+                return None
+            video_info = _hls_analyser_media(texte, url)
+
+        if not video_info.get("segments"):
+            return None
+
+        temporaire = Path(tempfile.mkdtemp(prefix="expert-hls-"))
+        video_local = temporaire / "video.mp4"
+        audio_local = temporaire / "audio.mp4" if audio_info else None
+        duree = _hls_telecharger_piste(video_info, entetes, video_local, "vidéo")
+        if audio_local:
+            _hls_telecharger_piste(audio_info, entetes, audio_local, "audio")
+
+        if cancel_event.is_set():
+            raise HlsAnnule()
+        send({"type": "progress", "detail": "Assemblage vidéo + audio…"})
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", str(video_local)]
+        if audio_local:
+            cmd += ["-i", str(audio_local), "-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", str(output)]
+        code, tail = run_ffmpeg(cmd, lambda ligne: None)
+        if cancel_event.is_set():
+            raise HlsAnnule()
+        if code != 0:
+            remove_file(output)
+            send({"type": "error", "detail": short_error(tail)})
+            return False
+        probleme = validate_output(ffprobe, output, duree)
+        if probleme:
+            remove_file(output)
+            send({"type": "error", "detail": probleme})
+            return False
+        return True
+    except HlsAnnule:
+        remove_file(output)
+        send({"type": "cancel"})
+        return False
+    except HlsErreur as exc:
+        remove_file(output)
+        send({"type": "error", "detail": str(exc)[:160]})
+        return False
+    finally:
+        if temporaire is not None:
+            shutil.rmtree(temporaire, ignore_errors=True)
+
+
 def seconds_of(match):
     return int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
 
@@ -450,7 +800,7 @@ def stream_types(ffprobe, path):
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def validate_output(ffprobe, path):
+def validate_output(ffprobe, path, expected_duration=None):
     try:
         size = path.stat().st_size
     except FileNotFoundError:
@@ -474,6 +824,30 @@ def validate_output(ffprobe, path):
         return ""
     if "video" not in kinds:
         return "Le MP4 n'a pas de vidéo, il a été supprimé."
+    if expected_duration and expected_duration > 0:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe, "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=nw=1:nk=1",
+                    str(path),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                **NO_WINDOW_FLAGS,
+            )
+            duree_reelle = float((proc.stdout or "").strip()) if proc.returncode == 0 else 0
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            duree_reelle = 0
+        if duree_reelle and duree_reelle < expected_duration * 0.95:
+            return (
+                "Téléchargement incomplet : "
+                + clock(duree_reelle) + " sur " + clock(expected_duration)
+            )
     return ""
 
 
@@ -487,6 +861,10 @@ def remove_file(path):
 
 
 def convert(ffmpeg, ffprobe, url, headers, user_agent, output):
+    par_plages = convert_hls_par_plages(ffmpeg, ffprobe, url, headers, user_agent, output)
+    if par_plages is not None:
+        return par_plages
+
     state = {"duration": None, "last": 0.0}
 
     def on_line(line):
@@ -519,7 +897,7 @@ def convert(ffmpeg, ffprobe, url, headers, user_agent, output):
             send({"type": "cancel"})
             return False
         try:
-            problem = validate_output(ffprobe, output) if code == 0 else "échec"
+            problem = validate_output(ffprobe, output, state["duration"]) if code == 0 else "échec"
         except OSError:
             problem = "" if code == 0 else "échec"
         if code == 0 and not problem:

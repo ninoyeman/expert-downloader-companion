@@ -18,6 +18,14 @@ https://addons.mozilla.org/fr/firefox/addon/expert_downloader/
 - `com.nino.downloadhelper.json` — exemple de manifeste macOS seulement (les
   installateurs génèrent eux-mêmes leur manifeste avec le bon chemin pour la machine)
 
+## Téléchargement HLS par fragments (correctif du 26 décembre 2026)
+
+Le companion gère aussi les playlists HLS dont les segments sont des plages
+d’octets (`EXT-X-BYTERANGE`) : il télécharge lui-même les fragments (vidéo et
+piste audio par défaut), les assemble en fMP4 local, puis muxe le tout avec
+ffmpeg sans réencodage. La durée réelle du fichier est vérifiée ; un fichier
+tronqué est supprimé au lieu d’être annoncé comme terminé.
+
 ## Prérequis
 
 - **Python 3**
